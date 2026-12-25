@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.4] - 2026-12-25
+
+### Added
+
+- `/btw` spending now counts in the main session's footer cost and `/session`
+  stats, through `pi.appendUsage()` (Pi 1.8.0 and later). Older Pi keeps
+  showing it in the `/btw` views only.
+
+### Fixed
+
+- **Answers from the RPC child did not stream.** Pi 0.84 stopped sending the
+  cumulative message with each RPC update and sends only deltas, so the answer
+  view stayed empty until the whole answer was done. The child client now
+  assembles the deltas; older Pi's snapshots still work.
+- A turn records the model that answered it. After `/model` changed, a slot
+  kept its running child but labelled new answers with the new model; an
+  inline fallback could be mislabelled the same way.
+- In Pi's fullscreen mode, a long answer lost its model/cost line and key hints
+  below the screen edge. The answer view now leaves room for Pi's footer, and
+  the history browser scrolls its list to keep the selected entry visible.
+
+### Tests
+
+- Development and CI run against Pi 1.11.0. A local fake model server now
+  drives the real RPC child, so a change to Pi's streaming protocol fails the
+  suite.
+
 ## [1.2.3] - 2026-10-16
 
 ### Fixed
