@@ -46,6 +46,7 @@ import {
   injectionText,
   queueQuestionToSlot,
   restoreStateFromMessages,
+  type AskOutcome,
 } from "../src/session-state.ts";
 import type {
   BtwSlot,
@@ -243,6 +244,29 @@ function addEntry(e: BtwEntry, slot?: BtwSlot, turn?: BtwTurn): void {
         : {}),
     });
   } catch (err) { logBtw("warn", "appendEntry failed", String(err)); }
+  recordSessionUsage(e, slot);
+}
+
+/**
+ * Count an answer's cost in the main session's footer and `/session` stats.
+ * `pi.appendUsage()` arrived in Pi 1.8.0; older Pi shows the cost in /btw only.
+ */
+function recordSessionUsage(e: BtwEntry, slot?: BtwSlot): void {
+  if (!e.usage || typeof api?.appendUsage !== "function") return;
+  const { input, output, cacheRead, cacheWrite, totalCost, costParts } = e.usage;
+  try {
+    api.appendUsage({
+      kind: "btw",
+      provider: e.modelProvider,
+      model: e.modelId,
+      usage: {
+        input, output, cacheRead, cacheWrite,
+        totalTokens: input + output + cacheRead + cacheWrite,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...costParts, total: totalCost },
+      },
+      ...(slot ? { note: `slot ${slot.index + 1}` } : {}),
+    });
+  } catch (err) { logBtw("warn", "appendUsage failed", String(err)); }
 }
 
 function delEntry(id: string): void { btwEntries = btwEntries.filter((e) => e.id !== id); }
@@ -461,7 +485,7 @@ async function fallbackAskStreaming(
   question: string,
   signal: AbortSignal,
   onPartial: (text: string) => void,
-): Promise<{ answer?: string; usage?: BtwUsage; error?: string }> {
+): Promise<AskOutcome> {
   const resolved = await resolveBtwModel(ctx);
   if ("error" in resolved) return { error: resolved.error };
   const { model, auth } = resolved;
@@ -492,16 +516,25 @@ async function fallbackAskStreaming(
         throw new Error(event.error?.errorMessage || `Request to ${model.id} failed.`);
       } else if (event.type === "done" && event.message) {
         const m = event.message;
+        const cost = m.usage?.cost;
         usage = {
           input: (m.usage as any)?.input ?? 0,
           output: (m.usage as any)?.output ?? 0,
           cacheRead: (m.usage as any)?.cacheRead ?? 0,
           cacheWrite: (m.usage as any)?.cacheWrite ?? 0,
-          totalCost: (m.usage as any)?.cost?.total ?? 0,
+          totalCost: cost?.total ?? 0,
+          ...(cost
+            ? {
+                costParts: {
+                  input: cost.input ?? 0, output: cost.output ?? 0,
+                  cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0,
+                },
+              }
+            : {}),
         };
       }
     }
-    return { answer, usage };
+    return { answer, usage, provider: model.provider, modelId: model.id };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     const low = msg.toLowerCase();
@@ -556,17 +589,27 @@ function bottomBorder(T: Theme, plainHints: string, styledHints: string, width: 
 
 /** Minimum body rows a boxed view will render regardless of terminal size. */
 const MIN_BODY_ROWS = 6;
-/** Chrome rows a boxed view needs on top of its body (borders, meta, hints). */
-const BOX_CHROME_ROWS = 8;
+/**
+ * Rows Pi keeps on screen around a view: its footer (directory, stats,
+ * extension status) and one transcript line. In fullscreen mode Pi clips a
+ * taller view at the bottom, which hides the meta line and key hints.
+ */
+const HOST_ROWS = 4;
+/** Rows the answer view adds to its body (borders, question, meta, hints). */
+const BOX_CHROME_ROWS = 9;
+/** Rows the history browser adds to its list (borders, trailing blank). */
+const HISTORY_CHROME_ROWS = 3;
+/** Rows an expanded history entry adds to its answer (question, scroll, meta). */
+const HISTORY_ENTRY_ROWS = 3;
 
 /**
  * Body height for a boxed view. `Component.render()` only receives the width,
  * so read the row count off the TUI's terminal and leave room for the chrome.
  */
-function bodyRows(tui: BtwTui): number {
+function bodyRows(tui: BtwTui, reserved = HOST_ROWS + BOX_CHROME_ROWS, min = MIN_BODY_ROWS): number {
   const rows = tui.terminal?.rows;
   if (typeof rows !== "number" || !Number.isFinite(rows)) return 30;
-  return Math.max(MIN_BODY_ROWS, rows - BOX_CHROME_ROWS);
+  return Math.max(min, rows - reserved);
 }
 
 /** The slice of the TUI instance these views actually use. */
@@ -777,22 +820,26 @@ class BtwHistoryView implements Component {
       lines.push(L(T, ` ${T.fg("dim", "Type /btw <question> to ask one.")}`, cw));
       lines.push(L(T, "", cw));
     } else {
+      const list: string[] = [];
+      let selStart = 0;
+      let selEnd = 0;
       for (let i = 0; i < items.length; i++) {
         const e = items[i]!;
         const sel = i === this.selectedIndex;
         const exp = i === this.expandedIndex;
-        if (i > 0) lines.push(S(T, cw));
+        if (i > 0) list.push(S(T, cw));
+        if (sel) selStart = list.length;
         const mrk = sel ? T.fg("accent", "\u25b8") : " ";
-        lines.push(L(T, `${mrk} ${T.fg("dim", `${i + 1}`)}  ${T.fg(sel ? "accent" : "text", e.question)}`, cw));
+        list.push(L(T, `${mrk} ${T.fg("dim", `${i + 1}`)}  ${T.fg(sel ? "accent" : "text", e.question)}`, cw));
         if (exp && !e.error && e.answer) {
           const mdL = this.md.render(cw - 2);
           const max = bodyRows(this.tui);
           this.scrollOff = Math.min(this.scrollOff, Math.max(0, mdL.length - max));
           const vis = mdL.slice(this.scrollOff, this.scrollOff + max);
-          for (const l of vis) lines.push(L(T, ` ${l}`, cw));
+          for (const l of vis) list.push(L(T, ` ${l}`, cw));
           if (mdL.length > max) {
             const st = `\u2191\u2193 scroll \u00b7 ${this.scrollOff + 1}\u2013${this.scrollOff + vis.length} of ${mdL.length}`;
-            lines.push(L(T, ` ${T.fg("dim", st)}`, cw));
+            list.push(L(T, ` ${T.fg("dim", st)}`, cw));
           }
           const meta: string[] = [];
           if (e.modelId) meta.push(T.fg("dim", e.modelId));
@@ -800,11 +847,18 @@ class BtwHistoryView implements Component {
           if (e.usage?.input) meta.push(T.fg("dim", `in ${fmtTokens(e.usage.input)}`));
           if (e.usage?.output) meta.push(T.fg("dim", `out ${fmtTokens(e.usage.output)}`));
           if (e.usage?.totalCost) meta.push(T.fg("dim", `\$${e.usage.totalCost.toFixed(4)}`));
-          if (meta.length) lines.push(L(T, ` ${meta.join(" \u00b7 ")}`, cw));
+          if (meta.length) list.push(L(T, ` ${meta.join(" \u00b7 ")}`, cw));
         } else if (exp && e.error) {
-          lines.push(L(T, ` ${T.fg("error", "\u2717")} ${e.error}`, cw));
+          list.push(L(T, ` ${T.fg("error", "\u2717")} ${e.error}`, cw));
         }
+        if (sel) selEnd = list.length;
       }
+
+      // Show the part of a long list around the selected entry.
+      const rows = bodyRows(this.tui, HOST_ROWS + HISTORY_CHROME_ROWS, MIN_BODY_ROWS + HISTORY_ENTRY_ROWS);
+      const margin = Math.max(0, Math.floor((rows - (selEnd - selStart)) / 2));
+      const start = Math.max(0, Math.min(selStart - margin, list.length - rows));
+      lines.push(...list.slice(start, start + rows));
     }
 
     const isExp = this.expandedIndex !== null;
@@ -1198,7 +1252,7 @@ async function doAskRpc(ctx: ExtensionContext, question: string, slot: BtwSlot):
   const runFallback = async (
     q: string,
     onPartial: (text: string) => void,
-  ): Promise<{ answer?: string; usage?: BtwUsage; error?: string }> => {
+  ): Promise<AskOutcome> => {
     const controller = new AbortController();
     currentAbortController = controller;
     try {
@@ -1248,7 +1302,7 @@ async function doAskRpc(ctx: ExtensionContext, question: string, slot: BtwSlot):
           id: genId(),
           question: persistedTurn.question,
           answer: persistedTurn.answer ?? "",
-          modelProvider: model.provider,
+          modelProvider: persistedTurn.provider ?? model.provider,
           modelId: persistedTurn.modelId ?? model.id,
           timestamp: persistedTurn.finishedAt ?? Date.now(),
           usage: persistedTurn.usage,

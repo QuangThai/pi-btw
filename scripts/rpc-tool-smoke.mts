@@ -27,6 +27,10 @@ try {
     "Reply with exactly the package name and version from that file.",
   ].join("\n"));
 
+  const partials: string[] = [];
+  await child.ask("Count from 1 to 40 in words, one per line.", (text) => partials.push(text));
+  assert.ok(partials.length > 5, `Expected a live stream, got ${partials.length} update(s).`);
+
   const messages = JSON.stringify(child.details.messages);
   assert.match(messages, /[\"']name[\"']\s*:\s*[\"']read[\"']/i,
     "The child completed without a recorded read tool call.");
@@ -39,6 +43,7 @@ try {
     modelId,
     tool: "read",
     answer,
+    streamedUpdates: partials.length,
     turns: child.details.usage.turns,
   }));
 } finally {

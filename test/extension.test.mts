@@ -107,7 +107,7 @@ function makeHarness(options: { idle?: boolean; mode?: string } = {}) {
   btwExtension(ext);
 
   return {
-    ctx, notifications, sent, appended, statuses, commands, shortcuts, colorsUsed,
+    ctx, ext, notifications, sent, appended, statuses, commands, shortcuts, colorsUsed,
     component: () => lastComponent,
     async fire(event: string, payload: any = {}) {
       return eventHandlers.get(event)?.(payload, ctx);
@@ -641,4 +641,104 @@ test("a stream that fails after text arrived keeps the partial answer, as before
   const turn = await askInline(h);
   assert.equal(turn?.answer, "PARTIAL-ANSWER", JSON.stringify(turn));
   assert.equal(turn?.error, undefined);
+});
+
+test("an answer's usage counts towards the main session when Pi can record it", async () => {
+  const answerWithUsage = () => (async function* () {
+    yield { type: "text_delta", delta: "ANSWER" };
+    yield {
+      type: "done",
+      message: {
+        usage: {
+          input: 3, output: 5, cacheRead: 2, cacheWrite: 0,
+          cost: { input: 0.1, output: 0.2, cacheRead: 0.05, cacheWrite: 0, total: 0.35 },
+        },
+      },
+    };
+  })();
+
+  const h = makeHarness();
+  const recorded: any[] = [];
+  h.ext.appendUsage = (record: any) => { recorded.push(record); };
+  (h.ctx.modelRegistry as any).stream = answerWithUsage;
+  await askInline(h);
+  assert.deepEqual(recorded, [{
+    kind: "btw",
+    provider: "test-provider",
+    model: "test-model",
+    usage: {
+      input: 3, output: 5, cacheRead: 2, cacheWrite: 0, totalTokens: 10,
+      cost: { input: 0.1, output: 0.2, cacheRead: 0.05, cacheWrite: 0, total: 0.35 },
+    },
+    note: "slot 1",
+  }]);
+
+  // Pi before 1.8.0 has no appendUsage; the answer must be saved all the same.
+  const old = makeHarness();
+  (old.ctx.modelRegistry as any).stream = answerWithUsage;
+  const turn = await askInline(old);
+  assert.equal(turn?.answer, "ANSWER");
+  assert.equal(turn?.usage.totalCost, 0.35);
+});
+
+// The fake terminal has 40 rows. Pi keeps up to 4 (footer, one transcript
+// line) and clips a taller view at the bottom in fullscreen mode.
+const MAX_VIEW_ROWS = 36;
+const LONG_ANSWER = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join("\n");
+
+test("a long answer leaves room for its meta line, key hints, and Pi's footer", async () => {
+  const h = makeHarness();
+  let finish!: () => void;
+  const finished = new Promise<void>((r) => { finish = r; });
+  (h.ctx.modelRegistry as any).stream = () => (async function* () {
+    yield { type: "text_delta", delta: LONG_ANSWER };
+    await finished;
+    yield { type: "done", message: { usage: { input: 3, output: 5, cost: { total: 0.01 } } } };
+  })();
+  await h.fire("session_start", { reason: "startup" });
+  const { pending } = await openAnswerView(h, { id: "test-model", provider: "test-provider" });
+  const view = h.component()!;
+
+  const streaming = view.render(100);
+  assert.ok(streaming.some((l) => l.includes("generating...")), streaming.join("\n"));
+  assert.ok(streaming.some((l) => l.includes("of 100")), streaming.join("\n"));
+  assert.ok(streaming.length <= MAX_VIEW_ROWS, `streaming view is ${streaming.length} rows`);
+
+  finish();
+  await tick();
+  const done = view.render(100);
+  assert.ok(done.some((l) => l.includes("Esc dismiss")), done.join("\n"));
+  assert.ok(done.length <= MAX_VIEW_ROWS, `settled view is ${done.length} rows`);
+
+  view.input(KEY.escape);
+  await pending;
+});
+
+test("a long history stays on screen and follows the selection", async () => {
+  const h = makeHarness();
+  h.seed(Array.from({ length: 30 }, (_, i) => persistedTurn(0, i + 1, `question-${i + 1}.`, LONG_ANSWER)));
+  await h.fire("session_start", { reason: "resume" });
+  const pending = h.run("btw", "");
+  await tick();
+  const view = h.component()!;
+
+  const first = view.render(100).find((l) => l.includes("\u25b8"));
+  for (let i = 0; i < 30; i++) {
+    const lines = view.render(100);
+    assert.ok(lines.length <= MAX_VIEW_ROWS, `step ${i}: ${lines.length} rows`);
+    assert.ok(lines.some((l) => l.includes("\u25b8")), `step ${i}: selection is off screen`);
+
+    view.input(KEY.enter);
+    const expanded = view.render(100);
+    assert.ok(expanded.length <= MAX_VIEW_ROWS, `step ${i} expanded: ${expanded.length} rows`);
+    const at = expanded.findIndex((l) => l.includes("\u25b8"));
+    assert.ok(at > 0 && expanded[at + 1]?.includes("line 1"), `step ${i}: ${expanded.join("\n")}`);
+    assert.ok(expanded.some((l) => l.includes("of 100")), `step ${i}: scroll position is off screen`);
+    view.input(KEY.enter);
+    view.input(KEY.down);
+  }
+  assert.equal(view.render(100).find((l) => l.includes("\u25b8")), first, "selection wraps around");
+
+  view.input(KEY.escape);
+  await pending;
 });

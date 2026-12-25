@@ -5,7 +5,30 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import { BtwChild, buildPiRpcInvocation, summarizeProviderError } from "../src/btw-child.ts";
+import { startFakeProvider } from "./support/fake-provider.mts";
+import { BtwChild, buildPiRpcInvocation, PartialMessage, summarizeProviderError } from "../src/btw-child.ts";
+
+test("PartialMessage assembles the deltas Pi 0.84+ sends", () => {
+  const partial = new PartialMessage();
+  assert.equal(partial.apply(undefined), undefined);
+  assert.equal(partial.apply({ type: "text_start", contentIndex: 1 }), undefined);
+  assert.equal(partial.apply({ type: "thinking_delta", contentIndex: 0, delta: "hmm" }), "hmm");
+  assert.equal(partial.apply({ type: "text_delta", contentIndex: 1, delta: "Hel" }), "hmm\n\nHel");
+  assert.equal(partial.apply({ type: "text_delta", contentIndex: 1, delta: "lo" }), "hmm\n\nHello");
+  assert.equal(partial.apply({ type: "toolcall_delta", contentIndex: 2, delta: '{"path"' }), undefined);
+  // The end event is authoritative.
+  assert.equal(partial.apply({ type: "text_end", contentIndex: 1, content: "Hello!" }), "hmm\n\nHello!");
+
+  partial.reset();
+  assert.equal(partial.apply({ type: "text_delta", contentIndex: 0, delta: "next" }), "next");
+});
+
+test("PartialMessage reads the cumulative snapshot older Pi sends", () => {
+  const partial = new PartialMessage();
+  const snapshot = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
+  assert.equal(partial.apply({ type: "text_delta", contentIndex: 0, delta: "a", partial: snapshot("a") }), "a");
+  assert.equal(partial.apply({ type: "text_delta", contentIndex: 0, delta: "b", partial: snapshot("ab") }), "ab");
+});
 
 test("summarizeProviderError strips HTML error pages down to readable text", () => {
   const htmlError =
@@ -55,6 +78,32 @@ test("starts the RPC child, completes the handshake, and shuts down", async () =
     assert.equal(child.details.errorMessage, undefined);
   } finally {
     await child.stop();
+  }
+});
+
+test("streams each answer from the real RPC child and prices it separately", async () => {
+  const fake = await startFakeProvider(["one ", "two ", "three"]);
+  const child = new BtwChild(process.cwd(), fake.provider, fake.modelId);
+  try {
+    await child.ready();
+    // The second question must not start from the first one's text or cost.
+    for (let i = 0; i < 2; i++) {
+      const partials: string[] = [];
+      const answer = await child.ask("count", (text) => partials.push(text));
+      assert.equal(answer, "one two three");
+      assert.ok(partials.length > 1, `expected live updates, got ${JSON.stringify(partials)}`);
+      assert.ok("one two three".startsWith(partials[0]!.trim()) && partials[0] !== answer, partials[0]);
+      assert.equal(partials.at(-1), "one two three");
+
+      const usage = child.details.lastAskUsage!;
+      assert.equal(usage.output, 100);
+      assert.ok(Math.abs(usage.cost - 0.0012) < 1e-9, String(usage.cost));
+      assert.ok(Math.abs(usage.costParts!.input - 0.001) < 1e-9, JSON.stringify(usage.costParts));
+      assert.ok(Math.abs(usage.costParts!.output - 0.0002) < 1e-9, JSON.stringify(usage.costParts));
+    }
+  } finally {
+    await child.stop();
+    await fake.close();
   }
 });
 

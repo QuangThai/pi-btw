@@ -234,6 +234,26 @@ test("queueQuestionToSlot records the answer, usage, and turn on the slot", asyn
   assert.equal(slot.turns[0], turn, "the turn stays on the slot for /btw inject");
 });
 
+test("a turn names the model that answered, not the one now selected", async () => {
+  const state = createInitialState();
+  const slot = createSlot(state, 0);
+  await queueQuestionToSlot(baseArgs(state, { slot })).done;
+  // /model changed, but the slot still talks to its first child ("p/m").
+  const second = queueQuestionToSlot(baseArgs(state, { slot, provider: "new", modelId: "newer" }));
+  await second.done;
+  assert.equal(second.turn.provider, "p");
+  assert.equal(second.turn.modelId, "m");
+
+  const failing = queueQuestionToSlot(baseArgs(state, {
+    slot: createSlot(state, 1),
+    createChild: () => makeFakeChild({ readyError: new Error("boom") }),
+    onFallback: async () => ({ answer: "inline", provider: "other", modelId: "fallback-model" }),
+  }));
+  await failing.done;
+  assert.equal(failing.turn.provider, "other");
+  assert.equal(failing.turn.modelId, "fallback-model");
+});
+
 test("queueQuestionToSlot sends context once per child, not once per question", async () => {
   askCalls.length = 0;
   const state = createInitialState();

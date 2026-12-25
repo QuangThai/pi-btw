@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Message } from "@earendil-works/pi-ai";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
-import type { BtwChildHandle, ChildDetails, RpcEvent } from "./types.ts";
+import type { BtwChildHandle, BtwCostParts, ChildDetails, MessageUpdateEvent, RpcEvent } from "./types.ts";
 
 // ── Defaults ──
 
@@ -126,6 +126,42 @@ function getPartialText(msg: Message): string {
 }
 
 /**
+ * Rebuilds the text of a streaming assistant message from RPC events.
+ *
+ * Pi 0.84 and later send only deltas, keyed by content block. Older Pi sends a
+ * cumulative `partial` snapshot with every event, which wins when present.
+ */
+export class PartialMessage {
+  private blocks: (string | undefined)[] = [];
+
+  reset(): void {
+    this.blocks = [];
+  }
+
+  /** Apply one event; returns the text so far, or undefined if it adds none. */
+  apply(event: MessageUpdateEvent["assistantMessageEvent"]): string | undefined {
+    if (!event) return undefined;
+    const partial = event.partial as Message | undefined;
+    if (partial) {
+      return partial.role === "assistant" ? getPartialText(partial) || undefined : undefined;
+    }
+
+    const index = event.contentIndex;
+    if (typeof index !== "number") return undefined;
+    if (event.type === "text_delta" || event.type === "thinking_delta") {
+      if (!event.delta) return undefined;
+      this.blocks[index] = (this.blocks[index] ?? "") + event.delta;
+    } else if (event.type === "text_end" || event.type === "thinking_end") {
+      if (typeof event.content !== "string") return undefined;
+      this.blocks[index] = event.content;
+    } else {
+      return undefined;
+    }
+    return this.blocks.filter((block) => block?.trim()).join("\n\n") || undefined;
+  }
+}
+
+/**
  * Condense a provider error for display.
  *
  * Providers sometimes return a full HTML error page. Keep the leading status
@@ -141,6 +177,22 @@ export function summarizeProviderError(raw: string, max = 300): string {
     .trim();
   const text = stripped || raw.trim();
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/** `a + sign * b` per cost category; undefined when `a` and `b` both are. */
+function combineCostParts(
+  a: Partial<BtwCostParts> | undefined,
+  b: Partial<BtwCostParts> | undefined,
+  sign: 1 | -1,
+): BtwCostParts | undefined {
+  if (!a && !b) return undefined;
+  const part = (key: keyof BtwCostParts) => (a?.[key] ?? 0) + sign * (b?.[key] ?? 0);
+  return {
+    input: part("input"),
+    output: part("output"),
+    cacheRead: part("cacheRead"),
+    cacheWrite: part("cacheWrite"),
+  };
 }
 
 /** Get the final assistant text from a list of messages */
@@ -211,6 +263,7 @@ export class BtwChild implements BtwChildHandle {
     reject: (error: Error) => void;
   }>();
   private currentPartial = "";
+  private readonly partialMessage = new PartialMessage();
   private onPartial: ((text: string) => void) | undefined;
   private closed = false;
   private processError: Error | undefined;
@@ -308,6 +361,7 @@ export class BtwChild implements BtwChildHandle {
     // here to report usage for this answer alone.
     const beforeUsage = { ...this.details.usage };
     this.currentPartial = "";
+    this.partialMessage.reset();
     this.onPartial = onPartial;
     // Scope stop/error reporting to this ask so a provider failure here is not
     // confused with one from an earlier question in the same slot.
@@ -351,6 +405,7 @@ export class BtwChild implements BtwChildHandle {
         cacheRead: this.details.usage.cacheRead - beforeUsage.cacheRead,
         cacheWrite: this.details.usage.cacheWrite - beforeUsage.cacheWrite,
         cost: this.details.usage.cost - beforeUsage.cost,
+        costParts: combineCostParts(this.details.usage.costParts, beforeUsage.costParts, -1),
       };
     }
   }
@@ -492,6 +547,7 @@ export class BtwChild implements BtwChildHandle {
     if (this.handleResponse(data)) return;
     if (data.type === "agent_settled") this.handleAgentSettled(true);
     if (data.type === "agent_end") this.handleAgentEnd(data);
+    if (data.type === "message_start") this.handleMessageStart(data);
     if (data.type === "message_end" && data.message)
       this.handleMessageEnd(data.message as Message);
     if (data.type === "message_update") this.handleMessageUpdate(data);
@@ -553,12 +609,19 @@ export class BtwChild implements BtwChildHandle {
     }
   }
 
+  /**
+   * Block indexes restart with every assistant message (tool rounds, retries).
+   * Dropping the old text also keeps a retried attempt's leftovers from being
+   * reported as the answer when the final attempt fails.
+   */
+  private handleMessageStart(event: RpcEvent) {
+    if ((event.message as Message | undefined)?.role !== "assistant") return;
+    this.partialMessage.reset();
+    this.currentPartial = "";
+  }
+
   private handleMessageUpdate(event: RpcEvent) {
-    const assistantEvent = (event as any).assistantMessageEvent;
-    if (!assistantEvent) return;
-    const partial = assistantEvent.partial;
-    if (!partial || partial.role !== "assistant") return;
-    const text = getPartialText(partial as Message);
+    const text = this.partialMessage.apply((event as MessageUpdateEvent).assistantMessageEvent);
     if (!text || text === this.currentPartial) return;
     this.currentPartial = text;
     this.onPartial?.(text);
@@ -576,6 +639,9 @@ export class BtwChild implements BtwChildHandle {
         this.details.usage.cacheRead += u.cacheRead || 0;
         this.details.usage.cacheWrite += u.cacheWrite || 0;
         this.details.usage.cost += u.cost?.total || 0;
+        if (u.cost) {
+          this.details.usage.costParts = combineCostParts(this.details.usage.costParts, u.cost, 1);
+        }
         this.details.usage.contextTokens = u.totalTokens || 0;
       }
       if ((message as any).stopReason) this.details.stopReason = (message as any).stopReason;

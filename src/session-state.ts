@@ -238,6 +238,9 @@ export interface AskOutcome {
   answer?: string;
   usage?: BtwUsage;
   error?: string;
+  /** Provider and model that answered, when not the ones the turn asked for. */
+  provider?: string;
+  modelId?: string;
   viaFallback?: boolean;
 }
 
@@ -311,6 +314,7 @@ export function queueQuestionToSlot(args: QueueQuestionArgs): {
     question,
     startedAt: Date.now(),
     status: "queued",
+    provider,
     modelId,
   };
   slot.turns.push(turn);
@@ -371,6 +375,9 @@ export function queueQuestionToSlot(args: QueueQuestionArgs): {
 
         turn.answer = answer || "(no answer)";
         turn.usage = toUsage(slot.child.details.lastAskUsage);
+        // A slot keeps its child after /model changes, so the child knows best.
+        turn.provider = slot.child.details.provider;
+        turn.modelId = slot.child.details.modelId;
         slot.restored = false;
         turn.status = "answered";
       } catch (error) {
@@ -406,6 +413,8 @@ export function queueQuestionToSlot(args: QueueQuestionArgs): {
               return turn;
             }
             turn.viaFallback = true;
+            turn.provider = outcome.provider ?? turn.provider;
+            turn.modelId = outcome.modelId ?? turn.modelId;
             if (outcome.error) {
               turn.error = outcome.error;
               turn.status = "failed";
@@ -459,5 +468,6 @@ function toUsage(raw: BtwChildHandle["details"]["lastAskUsage"]): BtwUsage | und
     cacheRead: raw.cacheRead,
     cacheWrite: raw.cacheWrite,
     totalCost: raw.cost,
+    ...(raw.costParts ? { costParts: raw.costParts } : {}),
   };
 }

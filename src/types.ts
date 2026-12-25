@@ -14,6 +14,15 @@ export interface BtwUsage {
   cacheRead: number;
   cacheWrite: number;
   totalCost: number;
+  /** Per-category split of `totalCost`, when the provider reported one. */
+  costParts?: BtwCostParts;
+}
+
+export interface BtwCostParts {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
 }
 
 export interface BtwEntry {
@@ -44,7 +53,8 @@ export interface BtwTurn {
   turnIndex?: number;
   /** Usage for this turn only, not the running total for the slot. */
   usage?: BtwUsage;
-  /** Model that actually produced this turn. */
+  /** Provider and model that actually produced this turn. */
+  provider?: string;
   modelId?: string;
   /** True when the RPC child was unavailable and the inline fallback answered. */
   viaFallback?: boolean;
@@ -105,6 +115,7 @@ export interface ChildDetails {
     cacheRead: number;
     cacheWrite: number;
     cost: number;
+    costParts?: BtwCostParts;
     contextTokens: number;
   };
   /** Usage attributable to the most recent ask() only. */
@@ -114,6 +125,7 @@ export interface ChildDetails {
     cacheRead: number;
     cacheWrite: number;
     cost: number;
+    costParts?: BtwCostParts;
   };
   stopReason?: string;
   errorMessage?: string;
@@ -157,6 +169,9 @@ export interface MessageUpdateEvent extends RpcEvent {
     type: string;
     contentIndex?: number;
     delta?: string;
+    /** Authoritative block text on `text_end` / `thinking_end`. */
+    content?: string;
+    /** Cumulative snapshot. Only Pi before 0.84 sends it over RPC. */
     partial?: unknown;
   };
 }

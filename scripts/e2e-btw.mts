@@ -195,6 +195,12 @@ try {
   check("carries the answer", typeof d1.answer === "string" && d1.answer.length > 0);
   check("carries per-turn usage", !!d1.usage && d1.usage.output > 0, JSON.stringify(d1.usage));
 
+  const recorded = sessionEntries().filter((e) => e.type === "usage" && e.kind === "btw");
+  check("the turn's usage counts towards the main session (Pi 1.8.0+)",
+    recorded.length === 1 && recorded[0].usage.output === d1.usage?.output &&
+      recorded[0].usage.cost.total === d1.usage?.totalCost,
+    JSON.stringify(recorded));
+
   console.log("\n[3] a follow-up reuses the slot's child");
   const followStart = Date.now();
   const follow = await pi.send({ type: "prompt", message: "/btw And what is its version field?" });

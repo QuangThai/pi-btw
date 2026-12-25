@@ -26,7 +26,7 @@ Ask quick side questions without interrupting the main agent and without bloatin
 - **💉 Answer injection** — `/btw inject` hands the slot's answers to the main agent when you want them.
 - **📜 Session persistence** — Slot state survives `/resume`, `/fork`, and restarts.
 - **⌨️ Keyboard-first UI** — Scrollable answer view + full history browser.
-- **💰 Cost tracking** — Per-answer token/cost display.
+- **💰 Cost tracking** — Per-answer token/cost display. On Pi 1.8.0 and later, `/btw` spending also counts in the main session's footer and `/session` stats.
 - **🔧 Flexible model config** — Defaults to `ctx.model` (same as main agent). Optionally configure a cheaper model per-slot.
 
 ## Install
